@@ -140,8 +140,10 @@ def run_check(py, repo, folder, threads=0, timeout=600):
 
 
 PROBE = r"""
-import json, sys
+import json, re, sys
 out = {"python": sys.version.split()[0], "executable": sys.executable}
+def version_tuple_probe(v):
+    return tuple(int(x) for x in re.findall(r"\d+", str(v or ""))[:3])
 try:
     import hpfem
     out["hpfem"] = str(getattr(hpfem, "__version__", "?"))
@@ -208,7 +210,7 @@ try:
         feats["opt_mcmc"] = __import__("importlib").util.find_spec("emcee") is not None
         _spec = __import__("importlib").util.find_spec
         feats["opt_bo"] = _spec("botorch") is not None and _spec("torch") is not None
-        feats["study_ext"] = hasattr(hr, "_optimize") and hasattr(hr, "_StudyModel") and str(getattr(hpfem, "__version__", "")).startswith("0.5")
+        feats["study_ext"] = hasattr(hr, "_optimize") and hasattr(hr, "_StudyModel") and version_tuple_probe(getattr(hpfem, "__version__", "")) >= (0, 5)
     except Exception:
         feats["study"] = feats["opt_mcmc"] = feats["opt_bo"] = feats["study_ext"] = False
     out["features"] = feats
