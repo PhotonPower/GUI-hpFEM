@@ -33,6 +33,34 @@ UNIT_SCALE = {"nm": 1e-9, "µm": 1e-6, "mm": 1e-3, "m": 1.0}
 AIR, GLASS = "Luft", "Glas"
 SHAPES = {"sphere": "Kugel (gekrümmte Elemente)", "cube": "Würfel (an das Gitter angepasst)"}
 SYM = {False: "ganzes Modell", True: "Viertelmodell (x > 0, y > 0, Spiegelsymmetrie)"}
+SYM_MODES = {"none": "ganzes Modell", "quarter": "Viertelmodell (klassisch: nur x-polarisiert, senkrecht, längs z)",
+             "mirror": "Spiegelebenen (Bibliothek: beliebiger Einfall und Polarisation)"}
+
+
+def sym_mode(m):
+    """'none', 'quarter' or 'mirror' of a model (models saved before the mirror planes only have ``quarter``)."""
+    if (m.get("mirror") or {}).get("enabled"):
+        return "mirror"
+    return "quarter" if m.get("quarter") else "none"
+
+
+def set_sym_mode(m, mode):
+    m["quarter"] = mode == "quarter"
+    m.setdefault("mirror", dict(MIRROR_DEFAULT))["enabled"] = mode == "mirror"
+
+
+MIRROR_DEFAULT = {"enabled": False, "x": True, "y": True, "z": False}
+INCIDENCE_DEFAULT = {"theta_deg": 0.0, "phi_deg": 0.0, "psi_deg": 0.0}
+
+
+def mirror_axes(m):
+    mi = m.get("mirror") or {}
+    return [ax for ax in "xyz" if mi.get(ax)] if mi.get("enabled") else []
+
+
+def oblique(m):
+    inc = m.get("incidence") or {}
+    return any(abs(float(inc.get(k, 0.0))) > 1e-12 for k in INCIDENCE_DEFAULT)
 GB = 1e9
 OBJ = "Objekt"
 OBJ_TAG = gm.TAG_OBJ
@@ -43,6 +71,7 @@ def default_model():
             "materials": {OBJ: {"type": "index", "n": 2.0, "k": 0.0}, AIR: {"type": "index", "n": 1.0, "k": 0.0}, GLASS: {"type": "index", "n": 1.5, "k": 0.0}},
             "object": OBJ,
             "half_width": 2.0, "outer": 3.0, "n": 2, "order": 2, "quarter": True, "fields": True, "max_gb": 16.0,
+            "mirror": dict(MIRROR_DEFAULT), "incidence": dict(INCIDENCE_DEFAULT),
             "sweep": {"start": 314.159, "stop": 314.159, "count": 1},
             "resonance": {"lam0_nm": 700.0, "num_modes": 3, "krylov": 0},
             "bands": {"radius": 0.25, "eps": 12.0, "eps_bg": 1.0, "bands": 6, "n_seg": 2, "cells": 4, "krylov": 0},
@@ -62,7 +91,7 @@ def ensure(m):
     for k, v in d.items():
         if k not in m:
             m[k] = copy.deepcopy(v)
-        elif isinstance(v, dict) and k in ("gmsh", "stack", "file", "adaptive"):
+        elif isinstance(v, dict) and k in ("gmsh", "stack", "file", "adaptive", "mirror", "incidence"):
             for kk, vv in v.items():
                 m[k].setdefault(kk, copy.deepcopy(vv))
     for name, spec in ((AIR, {"type": "index", "n": 1.0, "k": 0.0}), (GLASS, {"type": "index", "n": 1.5, "k": 0.0})):
@@ -352,8 +381,17 @@ def validate(m):
             out.append(("error", f"Innenraum und Außenrand mal Zellen je Radius (n) müssen ganzzahlig sein (hier {hw * n:g} und {outer * n:g})."))
         if hw - 1.0 < 0.5:
             out.append(("warning", "Weniger als ein halber Radius Abstand zwischen Objekt und PML: das Nahfeld wird vom PML gestört."))
-        if m["quarter"] and t == "resonance":
+        if (m["quarter"] or mirror_axes(m)) and t == "resonance":
             out.append(("error", "Resonanzen brauchen das ganze Modell (die Moden sind nicht alle symmetrisch)."))
+        if t == "scatter":
+            if m["quarter"] and oblique(m):
+                out.append(("error", "Das klassische Viertelmodell gilt nur für die x-polarisierte Welle längs z: für schrägen Einfall oder andere Polarisation „Spiegelebenen“ wählen."))
+            if (m.get("mirror") or {}).get("enabled") and not mirror_axes(m):
+                out.append(("error", "Spiegelebenen: mindestens eine Ebene (x = 0, y = 0, z = 0) wählen."))
+            if mirror_axes(m) and m["adaptive"]["enabled"]:
+                out.append(("error", "Spiegelebenen und hp-adaptive Verfeinerung lassen sich nicht kombinieren."))
+            if oblique(m) and m["shape"] == "cube":
+                out.append(("warning", "Würfel bei schrägem Einfall: Q ist auf die Projektion des Würfels senkrecht zum Strahl bezogen; es gibt keine analytische Referenz."))
     if m["order"] < 1:
         out.append(("error", "Ordnung ≥ 1."))
     try:
@@ -388,7 +426,12 @@ def job(m, max_gb=None):
     j["radius_nm"] = float(m["radius_nm"])
     kind = m["mesh_kind"]
     j["mesh_kind"] = kind
-    j["quarter"] = bool(m["quarter"]) and t == "scatter" and kind == "builtin"
+    axes = mirror_axes(m) if (t == "scatter" and kind == "builtin" and not m["adaptive"]["enabled"]) else []
+    j["quarter"] = bool(m["quarter"]) and t == "scatter" and kind == "builtin" and not axes
+    if axes:
+        j["mirror"] = axes
+    if t == "scatter" and kind == "builtin" and oblique(m):
+        j["incidence"] = {k: float(m["incidence"].get(k, 0.0)) for k in INCIDENCE_DEFAULT}
     if t == "scatter":
         j["wavelengths_nm"] = wavelengths(m)
         j["eps"] = [[e.real, e.imag] for e in eps_list(m)]
@@ -631,6 +674,8 @@ def scatter_dataframe(points):
                           "ΔQ_abs / Q_sca,Mie (%)": 100 * (p["q_abs"] - p["mie_q_abs"]) / max(abs(p["mie_q_sca"]), 1e-30)})
             if "stack_R" in p:
                 r.update({"R (Stapel)": p["stack_R"], "T (Stapel)": p["stack_T"], "A (Stapel)": p["stack_A"]})
+            if "parts" in p:
+                r["Teilrechnungen"] = p["parts"]
             r["Zeit (s)"] = p.get("seconds", np.nan)
         rows.append(r)
     return pd.DataFrame(rows)
