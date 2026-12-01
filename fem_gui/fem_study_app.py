@@ -199,7 +199,7 @@ def tab_job(work, ctx):
             st.warning("Das eingestellte Python hat kein hpfem mit Studien (hpfem.run, Schema 2; hp-FEM M16 S9). Anzeigen geht trotzdem.")
         needs_ext = bool(job) and fr.study_needs_worker(job)
         if needs_ext and lib_ok and not ctx["FEATS"].get("study_ext", False):
-            st.error("Die erweiterten Optionen (Nebenbedingungen, Pareto, Mehrstufen) brauchen hpfem 0.5.x mit hpfem.run._optimize im eingestellten Python.")
+            st.error("Die erweiterten Optionen (Nebenbedingungen, Pareto, Mehrstufen) brauchen hpfem ab 0.5 mit hpfem.run._optimize im eingestellten Python.")
             lib_ok = False
         if needs_ext and optimize_needs_botorch(job) and not ctx["FEATS"].get("opt_bo", False):
             st.error(BOTORCH_HINT)
