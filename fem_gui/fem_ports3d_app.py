@@ -192,6 +192,13 @@ def _ring_params(m, ver):
     r["half"] = c[3].checkbox("Halbes Modell", value=bool(r["half"]), key=f"p3_rhf_{ver}", help="Nur z ≥ h/2 vernetzen, die Mittelebene der Kerne ist eine magnetische Wand (TE-ähnliche Moden: E tangential gerade). "
                                                                                            "Spart etwa ein Drittel der Unbekannten und mehr Speicher; die S-Parameter sind die des ganzen Bauteils.")
     c = st.columns(4)
+    r["quarter"] = c[0].checkbox("Viertelmodell", value=bool(r.get("quarter", False)) and bool(r["half"]), key=f"p3_rqt_{ver}", disabled=not r["half"],
+                                 help="Nur x ≤ 0, y ≤ 0 (Bus A mit Port 1; nur zusammen mit dem halben Modell, so in der Bibliothek geprüft): das Bauteil ist zu x = 0 und y = 0 spiegelsymmetrisch. "
+                                      "Der Start an Port 1 ist das Mittel der vier Spiegelparitäten, je eine Einport-Rechnung auf dem Viertel mit magnetischer oder PEC-Wand auf den Ebenen; "
+                                      "daraus die S-Parameter des ganzen Bauteils (Vorzeichen der Amplituden an Port 3 und 4 gegen das ganze Modell fest, die Leistungen gleich). "
+                                      "Ein Viertel der Unbekannten, aber vier Faktorisierungen je Wellenlänge.")
+    r["quarter"] = bool(r["quarter"]) and bool(r["half"])
+    c = st.columns(4)
     r["order_core"] = int(c[0].number_input("Ordnung p am Kern", 1, 5, int(r["order_core"]), key=f"p3_roc_{ver}", help="Zellen innerhalb der Reichweite vom Kern bekommen diese Ordnung."))
     r["order_far"] = int(c[1].number_input("Ordnung p fern", 1, 5, int(r["order_far"]), key=f"p3_rof_{ver}"))
     r["reach_nm"] = _num(c[2], "Reichweite Kernordnung (nm)", f"p3_rre_{ver}", r["reach_nm"], 25.0, 0.0, 2000.0, "Abstand vom Kern (Zellschwerpunkte), bis zu dem die höhere Ordnung gilt (Bibliothek: 250 nm).")

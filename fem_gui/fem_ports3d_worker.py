@@ -348,7 +348,7 @@ def ring_geometry(job):
     import fem_ring3d_mesh as rm
 
     return rm.geometry(radius=job["radius_nm"], width=job["width_nm"], height=job["height_nm"], gap=job["gap_nm"], margin_x=job["margin_x_nm"], margin_y=job["margin_y_nm"],
-                       margin_z=job["margin_z_nm"], cell_core=job["cell_core_nm"], cell_far=job["cell_far_nm"], grade=job["grade_nm"], half=bool(job["half"]))
+                       margin_z=job["margin_z_nm"], cell_core=job["cell_core_nm"], cell_far=job["cell_far_nm"], grade=job["grade_nm"], half=bool(job["half"]), quarter=bool(job.get("quarter")))
 
 
 def ring_mesh(h, job, folder=None):
@@ -374,7 +374,8 @@ def ring_mesh(h, job, folder=None):
             mesh.set_facet_tag(int(f), below if y < 0 else above)
     d = rm.core_distance(g, np.asarray(mesh.cell_centroids) / NM)
     orders = np.where(d < float(job["reach_nm"]), int(job["order_core"]), int(job["order_far"])).astype(int)
-    return mesh, dict(kind="ring", orders=orders.tolist(), geometry=g, port_tags=list(rm.PORT_TAGS), wall=rm.TAG_WALL, symmetry=rm.TAG_SYMMETRY, half=bool(job["half"]))
+    return mesh, dict(kind="ring", mesh=mesh, orders=orders.tolist(), geometry=g, port_tags=list(rm.PORT_TAGS), wall=rm.TAG_WALL, symmetry=rm.TAG_SYMMETRY, half=bool(job["half"]),
+                      quarter=bool(job.get("quarter")), mirror_tags=(rm.TAG_MIRROR_X, rm.TAG_MIRROR_Y))
 
 
 def ring_materials(h, core, clad):
@@ -396,9 +397,54 @@ def solver_backend(h, name):
     return member
 
 
+PARITIES = ((1, 1), (1, -1), (-1, 1), (-1, -1))    # (x, y): +1 magnetic wall (natural), -1 PEC wall on the cut plane
+
+
+def ring_solve_quarter(h, nd, job, info, lam, core, clad, solver, sample_points=None):
+    """Quarter model (port of ``solve_quarter`` of the library example): the launch at port 1 is the mean of the four mirror parities (sx, sy) of the device about x = 0 and y = 0
+    (incoming amplitudes (1, sx, sy, sx sy) at the ports 1-4); each parity is a one-port problem on the quarter x, y <= 0 with a magnetic (+1, natural) or PEC (-1) wall on each cut
+    plane and gives the reflection r(sx, sy) at port 1; s_1 = <r>, s_2 = <sx r>, s_3 = <sy r>, s_4 = <sx sy r> (mean over the parities). The amplitudes of the ports 2-4 carry a fixed
+    sign against the full model's own mode (the powers do not). ``sample_points`` (n, 3) [m] in the quarter: the field of each parity there is returned as well, one factorisation at a
+    time. Returns (point dict, None, list of the four sampled fields or None)."""
+    t0 = time.time()
+    port, wall = info["port_tags"][0], info["wall"]
+    omega = 2 * np.pi * h.constants.c0 / (lam * NM)
+    pmc = [info["symmetry"]] if info["half"] else []
+    refl, fields, beta = [], [], 0.0
+    for sx, sy in PARITIES:
+        setup = h.ScatteringSetup3D()
+        setup.omega = omega
+        setup.materials = ring_materials(h, core, clad)
+        setup.pec_tags = [wall] + ([info["mirror_tags"][0]] if sx < 0 else []) + ([info["mirror_tags"][1]] if sy < 0 else [])
+        if solver is not None:
+            setup.solver = solver
+        setup.ports = [h.WaveguidePort(port, 1, [1.0], pmc)]                       # the port rim on y = 0 stays PEC for both parities (as the split end faces of the full model)
+        problem = h.Scattering3D(nd, setup)
+        solution = problem.solve()
+        a = problem.port_coefficients(solution)[0]
+        refl.append(a.outgoing[0] / a.incoming[0])
+        beta = complex(problem.port_modes(0).modes[0].beta).real
+        if sample_points is not None:
+            vals, cells = problem.sample(solution, h.PointLocator3D(info["mesh"]), sample_points)
+            v = np.asarray(vals, dtype=complex)
+            v[np.asarray(cells) < 0] = np.nan
+            fields.append(v)
+        del problem, solution
+    r = np.array(refl)
+    sg = np.array(PARITIES, dtype=float)
+    s = [r.mean(), (sg[:, 0] * r).mean(), (sg[:, 1] * r).mean(), (sg[:, 0] * sg[:, 1] * r).mean()]
+    power = [float(abs(v) ** 2) for v in s]
+    point = dict(lam_nm=float(lam), s=[[float(v.real), float(v.imag)] for v in s], power=power, power_sum=float(sum(power)), R=power[0], through=power[1], drop=power[2], add=power[3],
+                 T=float(power[1] + power[2] + power[3]), loss=float(1.0 - sum(power)), n_eff0=float(beta / omega * h.constants.c0), seconds=float(time.time() - t0),
+                 dofs=int(nd.num_dofs), parities=[[float(v.real), float(v.imag)] for v in r])
+    return point, None, (fields if sample_points is not None else None)
+
+
 def ring_solve(h, nd, job, info, lam, core, clad, solver, launch=True):
     """Launch at port 1 at wavelength lam [nm]: the power-normalised complex amplitudes of the four ports (through = port 2, drop = port 3, add = port 4, reflection = port 1);
-    returns (point dict, problem, solution)."""
+    returns (point dict, problem, solution). Quarter model: ``ring_solve_quarter`` (problem None)."""
+    if info.get("quarter"):
+        return ring_solve_quarter(h, nd, job, info, lam, core, clad, solver)
     pt = info["port_tags"]
     setup = h.ScatteringSetup3D()
     setup.omega = 2 * np.pi * h.constants.c0 / (lam * NM)
@@ -498,6 +544,33 @@ def ring_reference(h, job, orders, core, clad):
     return out
 
 
+def ring_field_quarter(h, nd, job, info, lam, core, clad, solver, folder, name):
+    """|E|^2 of the launch at port 1 over the whole x-y plane from the four parity solutions on the quarter: a point is folded into x, y <= 0, and the parity (sx, sy) field there is
+    carried back by E(R x) = s R E(x) (a vector mirrored about the plane, times the parity: +1 magnetic wall, -1 PEC wall); the launch is the mean of the four."""
+    import fem_ring3d_mesh as rm
+
+    g = info["geometry"]
+    bus_y, X, Y = rm.extent(g)
+    z = (g["height"] / 2 + (10.0 if info["half"] else 0.0)) * NM
+    nx = int(min(220, max(40, round(2 * X / 40.0))))
+    ny = int(min(220, max(40, round(2 * Y / 40.0))))
+    xs = np.linspace(-X * NM * 0.999, X * NM * 0.999, nx)
+    ys = np.linspace(-Y * NM * 0.999, Y * NM * 0.999, ny)
+    XX, YY = np.meshgrid(xs, ys, indexing="ij")
+    flip_x, flip_y = XX.ravel() > 0, YY.ravel() > 0
+    pts = np.stack([-np.abs(XX.ravel()), -np.abs(YY.ravel()), np.full(XX.size, z)], axis=1)
+    point, _, fields = ring_solve_quarter(h, nd, job, info, lam, core, clad, solver, sample_points=pts)
+    e = np.zeros(pts.shape, dtype=complex)
+    for (sx, sy), v in zip(PARITIES, fields):
+        v = v.copy()
+        v[flip_x, 0] *= -1.0
+        v[flip_y, 1] *= -1.0
+        e += v * (np.where(flip_x, sx, 1.0) * np.where(flip_y, sy, 1.0))[:, None]
+    e2 = np.sum(np.abs(e / 4.0) ** 2, axis=1)
+    np.savez_compressed(Path(folder) / name, xs=xs, ys=ys, e2=e2.reshape(XX.shape))
+    return name
+
+
 def ring_field(h, nd, mesh, job, info, problem, solution, folder, name):
     """|E|^2 of the launch solution on the x-y plane through the mid-height of the cores (z = h/2; the half model starts there: 10 nm above) and save it."""
     g = info["geometry"]
@@ -526,7 +599,7 @@ def run_ring(h, job, folder, mesh, info, est, out, flush):
     L_nm = 2 * np.pi * g["radius"]
     target = float(job["target_nm"])
     ng_core, ng_clad = job["ng"]["core"][1], job["ng"]["clad"][1]
-    ring = dict(radius_nm=g["radius"], length_nm=float(L_nm), target_nm=target, scan="auto" if job.get("auto") else "manual", half=bool(info["half"]), reference={}, fit=None,
+    ring = dict(radius_nm=g["radius"], length_nm=float(L_nm), target_nm=target, scan="auto" if job.get("auto") else "manual", half=bool(info["half"]), quarter=bool(info.get("quarter")), reference={}, fit=None,
                 chosen_m=None, lam_ref_nm=None, fsr_ref_nm=None, n_eff_bus=None, n_g=None, fsr_ng_nm=None)
     out["ring"] = ring
     flush()
@@ -618,8 +691,11 @@ def run_ring(h, job, folder, mesh, info, est, out, flush):
             idx = best.get("eps_index", 0)
             core, clad = job["eps_core"][min(idx, len(job["eps_core"]) - 1)], job["eps_clad"][min(idx, len(job["eps_clad"]) - 1)]
             say(f"field at the strongest drop, lambda = {best['lam_nm']:.4f} nm")
-            pt, prob, sol = ring_solve(h, nd, job, info, best["lam_nm"], core, clad, solver)
-            best["field_file"] = ring_field(h, nd, mesh, job, info, prob, sol, folder, "field_ring.npz")
+            if info.get("quarter"):
+                best["field_file"] = ring_field_quarter(h, nd, job, info, best["lam_nm"], core, clad, solver, folder, "field_ring.npz")
+            else:
+                pt, prob, sol = ring_solve(h, nd, job, info, best["lam_nm"], core, clad, solver)
+                best["field_file"] = ring_field(h, nd, mesh, job, info, prob, sol, folder, "field_ring.npz")
             flush()
     except Exception as exc:
         say(f"ERROR {type(exc).__name__}: {exc}")

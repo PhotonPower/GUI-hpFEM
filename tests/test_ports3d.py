@@ -401,6 +401,12 @@ def test_app_ring_device_and_results_without_exception(tmp_path):
         assert not at.exception, (name, [e.value for e in at.exception])
     assert at.session_state["td_model"]["p3"]["device"] == "ring"
     ver = at.session_state["td_ver"]
+    at.checkbox(key=f"p3_rqt_{ver}").check().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert at.session_state["td_model"]["p3"]["ring"]["quarter"] is True
+    at.checkbox(key=f"p3_rhf_{ver}").uncheck()
+    at.run()                                      # no quarter without the half model
+    assert not at.exception, [e.value for e in at.exception] and at.session_state["td_model"]["p3"]["ring"]["quarter"] is False
     at.radio(key=f"p3_rsc_{ver}").set_value("auto").run()
     assert not at.exception, [e.value for e in at.exception]
     at.radio(key=f"p3_dev_{ver}").set_value("straight").run()
@@ -442,3 +448,105 @@ def test_sidebar_mode_threed_wg_opens_ports_task(tmp_path):
     assert not at.exception, [e.value for e in at.exception]
     assert at.session_state["td_model"]["task"] == "ports"
     assert any("3D-Wellenleiter" in o for o in at.sidebar.radio(key="app_mode").options)
+
+
+# ------------------------------------------------------------------------------------------------------------------ ring: quarter model
+def test_ring_quarter_job_validation_and_mesh_groups(tmp_path):
+    m = ring_model(quarter=True)
+    j = fp.job(m)
+    assert j["quarter"] is True and j["half"] is True
+    m["ring"]["half"] = False
+    assert any("zusammen mit dem halben Modell" in t for lv, t in fp.validate(m) if lv == "error") and fp.job(m)["quarter"] is False
+    assert fp.job(ring_model())["quarter"] is False
+    pytest.importorskip("gmsh")
+    import fem_ring3d_mesh as rm
+
+    g = rm.geometry(radius=1500.0, cell_core=300.0, cell_far=600.0, half=True, quarter=True)
+    text = Path(rm.build(g, str(tmp_path / "q.msh"))).read_text(encoding="utf-8")
+    names = text.split("$PhysicalNames")[1].split("$EndPhysicalNames")[0]
+    assert all(n in names for n in ('"cladding"', '"core"', '"wall"', '"port_left"', '"symmetry"', '"mirror_x"', '"mirror_y"')) and '"port_right"' not in names
+
+
+def mirror_quarter(h, quarter, rm):
+    """The half model (four ports) as the images of the quarter mesh under the mirrors about x = 0 and y = 0 (port of ``mirror_quarter`` of the library example): a mesh with exactly
+    the symmetry the quarter model assumes, so the parity decomposition can be checked against the direct solve on the same discretisation."""
+    vertices, cells, tags = np.asarray(quarter.vertices), np.asarray(quarter.cells), np.asarray(quarter.cell_tags)
+    images = [(1, 1), (-1, 1), (1, -1), (-1, -1)]
+    scale = np.max(np.abs(vertices))
+    index, points, maps = {}, [], []
+    for sx, sy in images:
+        image = vertices * np.array([sx, sy, 1.0])
+        local = np.empty(len(image), dtype=np.int64)
+        for i, x in enumerate(image):
+            key = tuple(np.round(x / scale, 10))
+            if key not in index:
+                index[key] = len(points)
+                points.append(x)
+            local[i] = index[key]
+        maps.append(local)
+    full = h.Mesh3D(np.array(points), np.concatenate([mp[cells] for mp in maps]), list(np.tile(tags, 4)))
+    facets, facet_tags = [], []
+    for f in quarter.boundary_facets:
+        tag = quarter.facet_tag(int(f))
+        if tag in (rm.TAG_MIRROR_X, rm.TAG_MIRROR_Y) or tag < 0:
+            continue
+        fv = list(quarter.facet_vertices(int(f)))
+        for (sx, _), mp in zip(images, maps):
+            facets.append(sorted(int(mp[v]) for v in fv))
+            facet_tags.append(rm.TAG_RIGHT if tag == rm.TAG_LEFT and sx < 0 else tag)
+    full.set_facet_tags(facets, facet_tags)
+    if quarter.geometry_order == 2:
+        nodes = np.asarray(quarter.edge_nodes)
+        out = np.zeros((full.num_edges, 3))
+        pairs = [(i, j) for i in range(4) for j in range(i + 1, 4)]
+        for (sx, sy), mp in zip(images, maps):
+            for c in cells:
+                for i, j in pairs:
+                    out[full.edge_id(int(mp[c[i]]), int(mp[c[j]]))] = nodes[quarter.edge_id(int(c[i]), int(c[j]))] * np.array([sx, sy, 1.0])
+        full.set_edge_nodes(out)
+    return full
+
+
+def test_ring_quarter_equals_the_mirrored_half_model_and_the_field_is_symmetric(tmp_path):
+    h = pytest.importorskip("hpfem")
+    pytest.importorskip("gmsh")
+    import fem_ports3d_worker as pw
+    import fem_ring3d_mesh as rm
+
+    m = ring_model(quarter=True, order_core=1, order_far=1)
+    job = fp.job(m)
+    job["wavelengths_nm"] = [1550.0]
+    mesh, info = pw.ring_mesh(h, job, tmp_path)
+    assert info["quarter"] and not [f for f in mesh.facets_with_tag(rm.TAG_RIGHT)]
+    nd = h.NedelecDofMap3D(mesh, list(info["orders"]))
+    core, clad = job["eps_core"][0], job["eps_clad"][0]
+    pq, _, _ = pw.ring_solve(h, nd, job, info, 1550.0, core, clad, None)
+    assert abs(pq["power_sum"] - 1.0) < 1e-5 and len(pq["parities"]) == 4
+    full = mirror_quarter(h, mesh, rm)                                                     # four images of the quarter: the same discretisation as the half model
+    for face, (below, above) in ((rm.TAG_LEFT, (rm.PORT_TAGS[0], rm.PORT_TAGS[2])), (rm.TAG_RIGHT, (rm.PORT_TAGS[1], rm.PORT_TAGS[3]))):
+        for f in full.facets_with_tag(face):
+            y = np.mean([full.vertex(int(v))[1] for v in full.facet_vertices(int(f))])
+            full.set_facet_tag(int(f), below if y < 0 else above)
+    info_full = dict(info, quarter=False)
+    nd_full = h.NedelecDofMap3D(full, [int(x) for x in np.tile(info["orders"], 4)])
+    pf, prob, sol = pw.ring_solve(h, nd_full, job, info_full, 1550.0, core, clad, None)
+    for k in ("R", "through", "drop", "add"):
+        assert pq[k] == pytest.approx(pf[k], abs=1e-7), k                                  # the library checks 3.5e-12 on its quick geometry
+    assert pq["n_eff0"] == pytest.approx(pf["n_eff0"], rel=1e-6)
+    # the |E|^2 of the launch assembled from the four parities equals the direct solution on the mirrored mesh, in all four quadrants
+    fq = np.load(tmp_path / pw.ring_field_quarter(h, nd, job, info, 1550.0, core, clad, None, tmp_path, "fq.npz"))["e2"]
+    ff = np.load(tmp_path / pw.ring_field(h, nd_full, full, job, info_full, prob, sol, tmp_path, "ff.npz"))["e2"]
+    ok = np.isfinite(fq) & np.isfinite(ff)
+    assert ok.mean() > 0.9 and np.allclose(fq[ok], ff[ok], rtol=1e-6, atol=1e-9 * np.nanmax(ff))
+
+
+def test_ring_quarter_worker_run_with_field(tmp_path):
+    pytest.importorskip("hpfem")
+    pytest.importorskip("gmsh")
+    code, res = run_worker(tmp_path / "q", ring_model(quarter=True, field_res=True))
+    assert code == 0 and res is not None
+    p = res["points"][0]
+    assert "error" not in p and abs(p["power_sum"] - 1.0) < 1e-5 and len(p["parities"]) == 4 and res["ring"]["quarter"] is True
+    assert p["field_file"] == "field_ring.npz" and (tmp_path / "q" / "field_ring.npz").is_file()
+    code, half = run_worker(tmp_path / "h", ring_model())
+    assert half["meta"]["dofs"] > 2 * res["meta"]["dofs"]                                  # about a quarter of the unknowns (the meshes differ)
