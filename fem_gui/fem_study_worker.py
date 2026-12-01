@@ -194,12 +194,12 @@ def run_extended(study, model, spec, original):
 
 
 def install():
-    """Replaces hpfem.run._optimize (hpfem 0.5.x)."""
+    """Replaces hpfem.run._optimize (hpfem 0.5.x and 0.6.x: hpfem/run.py and hpfem/opt are unchanged between v0.5.1 and v0.6.1)."""
     import hpfem
     import hpfem.run as run
 
-    if not str(getattr(hpfem, "__version__", "")).startswith("0.5"):
-        raise RuntimeError(f"fem_study_worker.py ist für hpfem 0.5.x gebaut (gefunden: {getattr(hpfem, '__version__', '?')}); bitte hpfem.run direkt benutzen")
+    if not str(getattr(hpfem, "__version__", "")).startswith(("0.5", "0.6")):
+        raise RuntimeError(f"fem_study_worker.py ist für hpfem 0.5.x und 0.6.x gebaut (gefunden: {getattr(hpfem, '__version__', '?')}); bitte hpfem.run direkt benutzen")
     if not hasattr(run, "_optimize"):
         raise RuntimeError("hpfem.run._optimize nicht gefunden: diese hpfem-Version passt nicht zum Studien-Worker")
     original = run._optimize
