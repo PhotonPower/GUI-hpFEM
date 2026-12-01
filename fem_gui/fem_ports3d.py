@@ -45,7 +45,7 @@ def default_model():
 def ring_defaults():
     """Parameters of the ring device (the cross-section, the gap and the materials are those of the model). Defaults: the cheap test case of the library (R = 1.5 µm, 150 nm
     cells, p = 1): it exercises the whole chain but resolves nothing of the resonator."""
-    return {"radius_nm": 1500.0, "margin_x_nm": 1000.0, "margin_y_nm": 750.0, "margin_z_nm": 605.0, "cell_core_nm": 150.0, "cell_far_nm": 400.0, "grade_nm": 600.0, "half": True,
+    return {"radius_nm": 1500.0, "margin_x_nm": 1000.0, "margin_y_nm": 750.0, "margin_z_nm": 605.0, "cell_core_nm": 150.0, "cell_far_nm": 400.0, "grade_nm": 600.0, "half": True, "quarter": False,
             "order_core": 1, "order_far": 1, "reach_nm": 250.0, "backend": "auto", "scan": "manual", "target_nm": 1550.0, "search_nm": 4.0,
             "reference": True, "ref_p": 2, "ref_cell_nm": 100.0, "field_res": False}
 
@@ -183,6 +183,8 @@ def validate_ring(m):
         out.append(("error", "Die ferne Zelle muss mindestens so groß sein wie die Zelle am Kern."))
     if min(r["margin_x_nm"], r["margin_y_nm"], r["margin_z_nm"]) < 200:
         out.append(("warning", "Ein Rand unter 200 nm klemmt die geführte Mode an der PEC-Wand ein (die Felder fallen über etwa 150 nm ab; Bibliothek: 750 nm seitlich, 605 nm oben und unten)."))
+    if r.get("quarter") and not r["half"]:
+        out.append(("error", "Das Viertelmodell gibt es nur zusammen mit dem halben Modell (so in der Bibliothek geprüft)."))
     if min(int(r["order_core"]), int(r["order_far"])) < 1:
         out.append(("error", "Ordnung ≥ 1."))
     if int(r["order_core"]) == 1:
@@ -241,7 +243,7 @@ def ring_job(m, j):
     target = lam_ref(m)
     j.update(width_nm=float(m["width_nm"]), height_nm=float(m["height_nm"]), gap_nm=float(m["gap_nm"]), radius_nm=float(r["radius_nm"]), margin_x_nm=float(r["margin_x_nm"]),
              margin_y_nm=float(r["margin_y_nm"]), margin_z_nm=float(r["margin_z_nm"]), cell_core_nm=float(r["cell_core_nm"]), cell_far_nm=float(r["cell_far_nm"]),
-             grade_nm=float(r["grade_nm"]), half=bool(r["half"]), order_core=int(r["order_core"]), order_far=int(r["order_far"]), reach_nm=float(r["reach_nm"]),
+             grade_nm=float(r["grade_nm"]), half=bool(r["half"]), quarter=bool(r.get("quarter", False)) and bool(r["half"]), order_core=int(r["order_core"]), order_far=int(r["order_far"]), reach_nm=float(r["reach_nm"]),
              backend=str(r["backend"]), auto=auto, target_nm=float(target), search_nm=float(r["search_nm"]), frozen=auto,
              eps_core=[eps_pair(m, m["core"], lam) for lam in (lams or [target])], eps_clad=[eps_pair(m, m["clad"], lam) for lam in (lams or [target])],
              reference=bool(r["reference"]), ref_p=int(r["ref_p"]), ref_cell_nm=float(r["ref_cell_nm"]), field_res=bool(r["field_res"]), field=False,

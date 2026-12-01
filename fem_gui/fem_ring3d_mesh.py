@@ -6,17 +6,20 @@ y = -/+ (R + w + gap), all in cladding between the PEC walls of a box; second-or
 ``grade`` from them. Physical groups: volumes 1 cladding, 2 core material; surfaces 10 walls, 11 the face x = -X, 12 the face x = +X (the worker splits each face at y = 0
 into the ports of the two buses), 15 the mid-plane z = h/2 of the half model (``half``: only z >= h/2 is meshed; the cladding is the same above and below, so the TE-like
 fields are even about the mid-plane of the cores and the plane is a magnetic wall; the S-parameters are those of the full device).
+``quarter`` (with ``half``): only x <= 0, y <= 0, i.e. bus A and its port at x = -X (tag 11 only); the cut planes x = 0 and y = 0 carry the tags 16 and 17 (the device is
+mirror-symmetric about both; the worker combines the four parities, see fem_ports3d_worker.ring_solve_quarter).
 """
 from __future__ import annotations
 
 TAG_CLAD, TAG_CORE = 1, 2
 TAG_WALL, TAG_LEFT, TAG_RIGHT, TAG_SYMMETRY = 10, 11, 12, 15
+TAG_MIRROR_X, TAG_MIRROR_Y = 16, 17              # quarter model: the cut planes x = 0 and y = 0 (PEC or magnetic wall, per parity)
 PORT_TAGS = (TAG_LEFT, TAG_RIGHT, 13, 14)       # 1 input (bus A, x = -X), 2 through (bus A, +X), 3 drop (bus B, -X), 4 add (bus B, +X)
 
 
 def geometry(**kw):
     """Mesh parameters [nm]; the defaults are those of the library example (production mesh)."""
-    g = dict(radius=2000.0, width=450.0, height=220.0, gap=200.0, margin_x=1000.0, margin_y=750.0, margin_z=605.0, cell_core=100.0, cell_far=300.0, grade=600.0, half=False)
+    g = dict(radius=2000.0, width=450.0, height=220.0, gap=200.0, margin_x=1000.0, margin_y=750.0, margin_z=605.0, cell_core=100.0, cell_far=300.0, grade=600.0, half=False, quarter=False)
     g.update(kw)
     return g
 
@@ -54,36 +57,49 @@ def build(g, path):
         gmsh.option.setNumber("General.Terminal", 0)
         gmsh.model.add("ring_resonator_3d")
         occ = gmsh.model.occ
-        box = occ.addBox(-X, -Y, z0, 2 * X, 2 * Y, z1 - z0)
+        quarter = bool(g.get("quarter"))
+        x_end, y_end = (0.0, 0.0) if quarter else (X, Y)
+        box = occ.addBox(-X, -Y, z0, X + x_end, Y + y_end, z1 - z0)
         hc = hgt - zc
         outer = occ.addCylinder(0, 0, zc, 0, 0, hc, g["radius"] + w / 2)
         inner = occ.addCylinder(0, 0, zc, 0, 0, hc, g["radius"] - w / 2)
         ring, _ = occ.cut([(3, outer)], [(3, inner)])
         buses = [occ.addBox(-X, s * bus_y - w / 2, zc, 2 * X, w, hc) for s in (-1, 1)]
         cores = ring + [(3, b) for b in buses]
+        if quarter:                                  # the quarter of the cores inside the box (bus B drops out)
+            clip = occ.addBox(-X, -Y, z0, X, Y, z1 - z0)
+            cores, _ = occ.intersect(cores, [(3, clip)])
         _, parts = occ.fragment([(3, box)], cores)
         occ.synchronize()
         silicon = sorted({t for part in parts[1:] for _, t in part})
         cladding = sorted({t for _, t in parts[0]} - set(silicon))
-        if len(silicon) != 3 or len(cladding) != 1:
-            raise RuntimeError(f"ring mesh: {len(silicon)} cores and {len(cladding)} claddings instead of 3 and 1 (check gap and margins)")
+        n_core = 2 if quarter else 3
+        if len(silicon) != n_core or len(cladding) != 1:
+            raise RuntimeError(f"ring mesh: {len(silicon)} cores and {len(cladding)} claddings instead of {n_core} and 1 (check gap and margins)")
         gmsh.model.addPhysicalGroup(3, cladding, TAG_CLAD, "cladding")
         gmsh.model.addPhysicalGroup(3, silicon, TAG_CORE, "core")
         tol = 1e-3 * g["cell_core"]
-        left, right, walls, symmetry = [], [], [], []
+        left, right, walls, symmetry, mirror_x, mirror_y = [], [], [], [], [], []
         for dim, tag in gmsh.model.getBoundary([(3, t) for t in cladding + silicon], oriented=False):
             x0, y0, zz0, x1, y1, zz1 = gmsh.model.getBoundingBox(dim, tag)
             if x1 < -X + tol:
                 left.append(tag)
-            elif x0 > X - tol:
-                right.append(tag)
+            elif x0 > x_end - tol:
+                (mirror_x if quarter else right).append(tag)
+            elif quarter and y0 > y_end - tol:
+                mirror_y.append(tag)
             elif g["half"] and zz1 < z0 + tol:
                 symmetry.append(tag)
             elif y1 < -Y + tol or y0 > Y - tol or zz1 < z0 + tol or zz0 > z1 - tol:
                 walls.append(tag)
         gmsh.model.addPhysicalGroup(2, walls, TAG_WALL, "wall")
         gmsh.model.addPhysicalGroup(2, left, TAG_LEFT, "port_left")
-        gmsh.model.addPhysicalGroup(2, right, TAG_RIGHT, "port_right")
+        if right:
+            gmsh.model.addPhysicalGroup(2, right, TAG_RIGHT, "port_right")
+        if mirror_x:
+            gmsh.model.addPhysicalGroup(2, mirror_x, TAG_MIRROR_X, "mirror_x")
+        if mirror_y:
+            gmsh.model.addPhysicalGroup(2, mirror_y, TAG_MIRROR_Y, "mirror_y")
         if symmetry:
             gmsh.model.addPhysicalGroup(2, symmetry, TAG_SYMMETRY, "symmetry")
         core_faces = [t for _, t in gmsh.model.getBoundary([(3, t) for t in silicon], oriented=False)]
