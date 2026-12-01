@@ -12,7 +12,7 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 160
-extend-exclude = ["fem_work"]
+extend-exclude = ["fem_work", "hp-FEM"]
 
 [tool.ruff.lint]
 select = ["E9", "F"]
