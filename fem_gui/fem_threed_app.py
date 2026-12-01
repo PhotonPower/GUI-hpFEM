@@ -405,13 +405,15 @@ def _tab_run(ctx, work):
             m["outer"] = _num(c[2], "Außenrand (in r)", f"td_ou_{ver}", m["outer"], 0.5, 1.5, 30.0, "Ende des PML; zwischen Innenraum und Außenrand liegt die Schicht.")
         m["order"] = int(c[3].number_input("Ordnung p", 1, 6, int(m["order"]), key=f"td_p_{ver}"))
         if t == "scatter" and kind == "builtin":
-            m["quarter"] = c[4].checkbox("Viertelmodell", value=bool(m["quarter"]), key=f"td_q_{ver}", help=ft.SYM[True] + ": nur für die x-polarisierte Welle längs z; Faktor 4 weniger Speicher.")
+            _symmetry_and_incidence(m, ver)
         if t == "scatter":
             _adaptive_params(m, ver)
         c = st.columns(2)
         m["fields"] = c[0].checkbox("Feldschnitte speichern", value=bool(m["fields"]), key=f"td_f_{ver}", disabled=t == "bands", help="|E|² auf zwei Ebenen je Wellenlänge bzw. Mode.")
         m["max_gb"] = _num(c[1], "Speichergrenze (GB)", f"td_mg_{ver}", m["max_gb"], 2.0, 0.5, 1000.0, "Der Worker bricht ab, wenn die Schätzung der Bibliothek darüber liegt.")
     errs = [x for lvl, x in ft.validate(m) if lvl == "error"]
+    if ft.mirror_axes(m) and m["task"] == "scatter" and not ctx["FEATS"].get("mirror", False) and not ctx["lib"].get("error"):
+        errs.append("Das eingestellte hpfem hat keine Spiegelsymmetrie (MirrorSymmetricScattering3D, ab hpfem 0.6): Symmetrie „Spiegelebenen“ geht dort nicht.")
     for e in errs:
         st.error(e)
     folder = work / "estimate"
@@ -506,6 +508,31 @@ def _tab_results(work):
         pa3.results(res, work, model)
     else:
         _res_bands(res, model)
+
+
+def _symmetry_and_incidence(m, ver):
+    """Symmetry (whole model, classic quarter model, mirror planes of the library) and the direction / polarisation of the plane wave (builtin meshes)."""
+    ft.ensure(m)
+    modes = list(ft.SYM_MODES)
+    mode = st.selectbox("Symmetrie", modes, index=modes.index(ft.sym_mode(m)), format_func=ft.SYM_MODES.get, key=f"td_sym_{ver}",
+                        help="Spiegelebenen: die Bibliothek (MirrorSymmetricScattering3D) zerlegt die Anregung in ihre Paritäten, rechnet jede Parität auf dem reduzierten "
+                             "Gebiet (PEC- bzw. magnetische Wand auf den Ebenen) und setzt Querschnitte und Felder des ganzen Problems wieder zusammen. Teile ohne Anregung entfallen.")
+    ft.set_sym_mode(m, mode)
+    c = st.columns(3)
+    if mode == "mirror":
+        mi = m["mirror"]
+        mi["x"] = c[0].checkbox("Ebene x = 0", value=bool(mi["x"]), key=f"td_mx_{ver}")
+        mi["y"] = c[1].checkbox("Ebene y = 0", value=bool(mi["y"]), key=f"td_my_{ver}")
+        mi["z"] = c[2].checkbox("Ebene z = 0", value=bool(mi["z"]), key=f"td_mz_{ver}", help="Die Kugel und der Würfel sind zu allen drei Ebenen symmetrisch.")
+        k = sum(bool(mi[a]) for a in "xyz")
+        if k:
+            st.caption(f"Gerechnet wird auf 1/{2 ** k} des Gebiets, höchstens {2 ** k} Teilrechnungen (schräger Einfall: meist alle; Welle mit der Symmetrie der Struktur: eine).")
+    inc = m["incidence"]
+    c = st.columns(3)
+    inc["theta_deg"] = _num(c[0], "Polarwinkel θ (°)", f"td_th_{ver}", inc["theta_deg"], 5.0, 0.0, 89.0, "Winkel der Ausbreitungsrichtung zur z-Achse (0: längs +z).")
+    inc["phi_deg"] = _num(c[1], "Azimut φ (°)", f"td_ph_{ver}", inc["phi_deg"], 5.0, -180.0, 180.0, "Richtung in der x-y-Ebene.")
+    inc["psi_deg"] = _num(c[2], "Polarisation ψ (°)", f"td_ps_{ver}", inc["psi_deg"], 5.0, -180.0, 180.0,
+                          "0: E in der Einfallsebene (bei θ = 0: längs x), 90: senkrecht dazu (s); dazwischen linear gedreht.")
 
 
 def _field_view(npz_path, quarter, model, key_prefix, title):

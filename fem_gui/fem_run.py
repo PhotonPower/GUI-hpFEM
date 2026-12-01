@@ -174,6 +174,7 @@ try:
     feats["thermo3d"] = all(hasattr(hpfem, n) for n in ("Thermal3D", "ThermoOptical3D", "Elasticity3D", "ElasticitySetup3D", "Scattering3D", "box_with_ball", "estimate_memory"))
     feats["threed"] = all(hasattr(hpfem, n) for n in ("Scattering3D", "Resonance3D", "BandStructure3D", "MieSphere", "box_with_ball", "estimate_memory"))
     feats["threed_ext"] = all(hasattr(hpfem, n) for n in ("LayerStack3D", "AdaptiveMesh3D", "PortModes3D", "WaveguidePort", "s_parameters", "read_gmsh", "hp_refine"))
+    feats["mirror"] = all(hasattr(hpfem, n) for n in ("MirrorSymmetricScattering3D", "MirrorPlane3D", "tag_mirror_plane"))
     try:
         import gmsh  # noqa: F401
 

@@ -34,6 +34,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 C0 = 299792458.0
 TAG_OBJ = 2
 TAG_SYM = 7                      # cut x = 0 of the quarter model (PEC)
+TAG_MIRROR = {"x": 21, "y": 22, "z": 23}     # cut planes of the mirror-symmetric model (hpfem.MirrorPlane3D), any excitation
+AXES = {"x": 0, "y": 1, "z": 2}
 TAG_INSIDE = 99                  # cells inside the measurement surface (on a copy of the mesh) when the object has several tags
 GRID = 41
 
@@ -52,6 +54,17 @@ def build_mesh(h, job, folder=None):
     if kind == "file" and job["task"] != "bands":
         return build_file(h, job)
     return build_builtin(h, job)
+
+
+def incidence(job):
+    """(direction d, unit polarisation vector e) of the plane wave of a builtin scatter job: ``incidence`` = {theta_deg, phi_deg, psi_deg}; d = (sin th cos ph,
+    sin th sin ph, cos th), e = cos psi e_theta + sin psi e_phi (psi = 0: in the plane of incidence, "p"; 90: "s"). Without it: along +z, E along x."""
+    inc = job.get("incidence") or {}
+    th, ph, ps = (np.deg2rad(float(inc.get(k, 0.0))) for k in ("theta_deg", "phi_deg", "psi_deg"))
+    d = np.array([np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)])
+    e_th = np.array([np.cos(th) * np.cos(ph), np.cos(th) * np.sin(ph), -np.sin(th)])
+    e_ph = np.array([-np.sin(ph), np.cos(ph), 0.0])
+    return d, np.cos(ps) * e_th + np.sin(ps) * e_ph
 
 
 def build_builtin(h, job):
@@ -83,8 +96,22 @@ def build_builtin(h, job):
                 continue
             if all(abs(mesh.vertex(int(v))[0]) < 1e-9 * max(a, 1e-30) + 1e-12 * a for v in mesh.facet_vertices(int(f))):
                 mesh.set_facet_tag(int(f), TAG_SYM)
-    area = np.pi * a * a if shape == "sphere" else (2 * a) ** 2
-    return mesh, dict(a=a, hw=hw, outer=outer, quarter=quarter, object_tags=[TAG_OBJ], interior=[-hw, hw, -hw, hw], area=area, zc=0.0, kind="builtin",
+    mirror = [ax for ax in "xyz" if ax in (job.get("mirror") or [])] if task == "scatter" and not quarter else []
+    planes = []
+    if mirror:
+        mesh = h.extract(mesh, lambda x: all(bool(x[AXES[ax]] > 0) for ax in mirror))
+        for ax in mirror:
+            nrm = np.zeros(3)
+            nrm[AXES[ax]] = 1.0
+            plane = h.MirrorPlane3D(np.zeros(3), nrm, TAG_MIRROR[ax])
+            if h.tag_mirror_plane(mesh, plane) <= 0:
+                raise RuntimeError(f"no facets on the mirror plane {ax} = 0")
+            planes.append(plane)
+    if shape == "sphere":
+        area = np.pi * a * a
+    else:                                              # projection of the cube (edge 2a) onto the plane normal to the beam
+        area = (2 * a) ** 2 * float(np.abs(incidence(job)[0]).sum()) if task == "scatter" else (2 * a) ** 2
+    return mesh, dict(a=a, hw=hw, outer=outer, quarter=quarter, mirror=mirror, planes=planes, object_tags=[TAG_OBJ], interior=[-hw, hw, -hw, hw], area=area, zc=0.0, kind="builtin",
                       sphere=a if shape == "sphere" else None)
 
 
@@ -161,6 +188,10 @@ def pml_box(h, job, info, k0):
     d = outer - hw
     if info["quarter"]:
         return h.PmlBox3D(np.array([0.0, 0.0, -hw]), np.array([hw, hw, hw]), [0.0, d, 0.0, d, d, d], k0, 1.0, prof)
+    if info.get("mirror"):                             # no layer on the mirror planes (lower side of a mirrored axis)
+        lo = np.array([0.0 if ax in info["mirror"] else -hw for ax in "xyz"])
+        wid = [w for ax in "xyz" for w in (0.0 if ax in info["mirror"] else d, d)]
+        return h.PmlBox3D(lo, np.full(3, hw), wid, k0, 1.0, prof)
     return h.PmlBox3D.uniform(np.full(3, -hw), np.full(3, hw), d, k0, 1.0, prof)
 
 
@@ -168,6 +199,10 @@ def pec_tags(h, info):
     t = h.box_tag
     if info["quarter"]:
         return [t.X_MAX, t.Y_MAX, t.Z_MIN, t.Z_MAX, TAG_SYM]
+    if info.get("mirror"):                             # the plane tags are not PEC: the parity of each part sets the wall
+        mn = {"x": t.X_MIN, "y": t.Y_MIN, "z": t.Z_MIN}
+        mx = {"x": t.X_MAX, "y": t.Y_MAX, "z": t.Z_MAX}
+        return [x for ax in "xyz" for x in ([mx[ax]] if ax in info["mirror"] else [mn[ax], mx[ax]])]
     return [t.X_MIN, t.X_MAX, t.Y_MIN, t.Y_MAX, t.Z_MIN, t.Z_MAX]
 
 
@@ -248,6 +283,8 @@ def slice_points(info):
         ys = np.linspace(yr[0] + eps, yr[1] - eps, GRID)
         zs = np.linspace(zlo + eps, zhi - eps, GRID if info["kind"] == "builtin" else 2 * GRID - 1)
         y0, z0 = 0.5 * (yr[0] + yr[1]) + eps, info.get("zc", 0.0) + eps
+        if info["kind"] == "builtin":                # no sample exactly on a mirror plane: the normal field jumps across a facet there, the cell found is arbitrary
+            xs, ys, zs = xs + eps, ys + eps, zs + eps
     X, Z = np.meshgrid(xs, zs, indexing="ij")
     pxz = np.stack([X.ravel(), np.full(X.size, y0), Z.ravel()], axis=1)
     X2, Y2 = np.meshgrid(xs, ys, indexing="ij")
@@ -280,16 +317,18 @@ def scatter_setup(h, job, info, i):
         s.incident = wave.field
         extra = dict(stack_R=float(wave.reflectance), stack_T=float(wave.transmittance), stack_A=float(wave.absorptance))
     else:
-        s.incident = h.plane_wave(np.array([1.0, 0.0, 0.0], dtype=complex), np.array([0.0, 0.0, k0]))
+        d, e = incidence(job)
+        s.incident = h.plane_wave(e.astype(complex), k0 * d)
     return s, omega, k0, eps, extra
 
 
 def scatter_post(h, job, info, mesh, problem, sol, pt, k0, eps, locator, planes, folder, i):
     """Cross sections (and Mie), field cuts of one solution into the point record pt."""
     mult = 4.0 if info["quarter"] else 1.0
+    mirror = bool(info.get("mirror"))
     surface = surface_of(h, mesh, info["object_tags"])
     area = info["area"]
-    cs = h.cross_sections(problem, sol, surface, 1.0)
+    cs = problem.cross_sections(sol, surface, 1.0) if mirror else h.cross_sections(problem, sol, surface, 1.0)   # mirror: the full problem, no factor
     pt.update(sigma_sca=mult * cs.scattering, sigma_abs=mult * cs.absorption, sigma_ext=mult * cs.extinction,
               q_sca=mult * cs.scattering / area, q_abs=mult * cs.absorption / area, q_ext=mult * cs.extinction / area)
     if info.get("sphere"):
@@ -299,9 +338,12 @@ def scatter_post(h, job, info, mesh, problem, sol, pt, k0, eps, locator, planes,
         (xs, zs, pxz, sxz), (_, ys, pxy, sxy) = planes
         fields = {}
         for key, pts, shp in (("xz", pxz, sxz), ("xy", pxy, sxy)):
-            vals, cells = problem.sample(sol, locator, pts)
-            e2 = np.sum(np.abs(vals) ** 2, axis=1)
-            e2[np.asarray(cells) < 0] = np.nan
+            if mirror:                                  # the full field anywhere in the full domain (NaN outside)
+                e2 = np.sum(np.abs(problem.field(sol, locator, pts)) ** 2, axis=1)
+            else:
+                vals, cells = problem.sample(sol, locator, pts)
+                e2 = np.sum(np.abs(vals) ** 2, axis=1)
+                e2[np.asarray(cells) < 0] = np.nan
             fields[key] = e2.reshape(shp)
         np.savez_compressed(folder / f"field_{i}.npz", xs=xs, ys=ys, zs=zs, xz=fields["xz"], xy=fields["xy"])
         pt["field_file"] = f"field_{i}.npz"
@@ -334,7 +376,12 @@ def run_scatter(h, job, folder, mesh, info, out, flush):
         try:
             s, omega, k0, eps, extra = scatter_setup(h, job, info, i)
             pt.update(extra)
-            problem = h.Scattering3D(nd, s)
+            if info.get("mirror"):
+                problem = h.MirrorSymmetricScattering3D(nd, s, info["planes"])
+                pt["parts"], pt["images"] = int(problem.num_parts), int(problem.num_images)
+                say(f"mirror symmetry {''.join(info['mirror'])}: {problem.num_parts} parts of {problem.num_images} images, {nd.num_dofs} unknowns each")
+            else:
+                problem = h.Scattering3D(nd, s)
             sol = problem.solve()
             scatter_post(h, job, info, mesh, problem, sol, pt, k0, eps, locator, planes, folder, i)
             pt["seconds"] = time.time() - t0
@@ -540,6 +587,8 @@ def main(argv=None) -> int:
             say(f"ERROR inspect: {type(exc).__name__}: {exc}")
             return 1
     try:
+        if job.get("mirror") and (job.get("adaptive") or {}).get("enabled"):
+            raise ValueError("mirror symmetry and the hp-adaptive loop cannot be combined")
         mesh, info = build_mesh(hpfem, job, folder)
         est = estimate(hpfem, job, mesh)
         save_mesh(folder, task, mesh)
@@ -554,7 +603,7 @@ def main(argv=None) -> int:
         say(f"ERROR memory estimate {est['human']} exceeds the limit of {job.get('max_gb', 16.0)} GB: reduce n, p or the box (or raise the limit).")
         return 1
     out = dict(meta=dict(name=job.get("name", ""), task=task, shape=job["shape"], mesh_kind=job.get("mesh_kind", "builtin"), started=time.strftime("%Y-%m-%d %H:%M:%S"),
-                         hpfem=str(getattr(hpfem, "__version__", "?")), quarter=info["quarter"], order=int(job["order"]), **est), points=[], modes=[])
+                         hpfem=str(getattr(hpfem, "__version__", "?")), quarter=info["quarter"], mirror="".join(info.get("mirror") or []), order=int(job["order"]), **est), points=[], modes=[])
     path = folder / "results.json"
 
     def flush():

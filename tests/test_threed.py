@@ -206,3 +206,109 @@ def test_app_renders_resonance_and_bands_results(tmp_path):
     (folder / "results.json").write_text(json.dumps(res), encoding="utf-8")
     at.run()
     assert not at.exception, [e.value for e in at.exception]
+
+
+# ------------------------------------------------------------------------------------------------------------------ mirror planes, oblique incidence
+def mirror_model(axes="xy", **kw):
+    m = small(order=1, **kw)
+    ft.set_sym_mode(m, "mirror")
+    for a in "xyz":
+        m["mirror"][a] = a in axes
+    return m
+
+
+def test_mirror_model_job_and_validation():
+    m = mirror_model("xz")
+    j = ft.job(m)
+    assert j["mirror"] == ["x", "z"] and j["quarter"] is False and "incidence" not in j
+    m["incidence"].update(theta_deg=30.0, psi_deg=90.0)
+    assert ft.job(m)["incidence"] == {"theta_deg": 30.0, "phi_deg": 0.0, "psi_deg": 90.0}
+    assert not [t for lv, t in ft.validate(m) if lv == "error"]
+    q = small()
+    q["incidence"]["theta_deg"] = 20.0                                   # the classic quarter model is only for the normal x-polarised wave
+    assert any("Spiegelebenen" in t for lv, t in ft.validate(q) if lv == "error")
+    ft.set_sym_mode(q, "mirror")
+    for a in "xyz":
+        q["mirror"][a] = False
+    assert any("mindestens eine Ebene" in t for lv, t in ft.validate(q) if lv == "error")
+    q["mirror"]["x"] = True
+    q["adaptive"]["enabled"] = True
+    assert any("hp-adaptive" in t for lv, t in ft.validate(q) if lv == "error") and "mirror" not in ft.job(q)
+    old = {k: v for k, v in small().items() if k not in ("mirror", "incidence")}          # a model saved before the mirror planes
+    ft.ensure(old)
+    assert ft.sym_mode(old) == "quarter" and old["mirror"]["enabled"] is False
+
+
+def test_incidence_vectors():
+    import fem_threed_worker as tw
+    d, e = tw.incidence({})
+    assert np.allclose(d, [0, 0, 1]) and np.allclose(e, [1, 0, 0])                       # the classic wave
+    d, e = tw.incidence({"incidence": {"theta_deg": 30, "phi_deg": 20, "psi_deg": 90}})
+    assert np.linalg.norm(d) == pytest.approx(1) and abs(d @ e) < 1e-14 and np.allclose(e, [-np.sin(np.deg2rad(20)), np.cos(np.deg2rad(20)), 0])
+
+
+def test_mirror_meshes_and_planes():
+    hpfem = pytest.importorskip("hpfem")
+    if not hasattr(hpfem, "MirrorSymmetricScattering3D"):
+        pytest.skip("hpfem without mirror symmetry")
+    import fem_threed_worker as tw
+    full, _ = tw.build_mesh(hpfem, ft.job(small(quarter=False)))
+    for axes, frac in (("x", 2), ("xy", 4), ("xyz", 8)):
+        mesh, info = tw.build_mesh(hpfem, ft.job(mirror_model(axes)))
+        assert info["mirror"] == list(axes) and not info["quarter"] and mesh.num_cells * frac == full.num_cells
+        tags = {mesh.facet_tag(int(f)) for f in mesh.boundary_facets}
+        assert all(tw.TAG_MIRROR[a] in tags for a in axes)
+
+
+def test_mirror_reproduces_the_full_model_for_oblique_incidence(tmp_path):
+    hpfem = pytest.importorskip("hpfem")
+    if not hasattr(hpfem, "MirrorSymmetricScattering3D"):
+        pytest.skip("hpfem without mirror symmetry")
+    inc = dict(theta_deg=35.0, phi_deg=20.0, psi_deg=60.0)
+    full = small(order=1, quarter=False)
+    full["incidence"].update(inc)
+    c0, r0 = run_worker(tmp_path / "full", full)
+    m = mirror_model("xy")
+    m["incidence"].update(inc)
+    c1, r1 = run_worker(tmp_path / "mirror", m)
+    assert c0 == 0 and c1 == 0 and "error" not in r0["points"][0] and "error" not in r1["points"][0]
+    a, b = r0["points"][0], r1["points"][0]
+    assert b["parts"] == 4 and b["images"] == 4 and r1["meta"]["mirror"] == "xy" and r1["meta"]["quarter"] is False
+    for k in ("q_sca", "q_abs", "q_ext"):
+        assert b[k] == pytest.approx(a[k], rel=1e-6), k
+    fa, fb = np.load(tmp_path / "full" / a["field_file"]), np.load(tmp_path / "mirror" / b["field_file"])
+    assert fb["xz"].shape == fa["xz"].shape and np.isfinite(fb["xz"]).all()
+    assert np.allclose(fb["xz"], fa["xz"], rtol=1e-5, atol=1e-8 * fa["xz"].max())
+    assert np.allclose(fb["xy"], fa["xy"], rtol=1e-5, atol=1e-8 * fa["xy"].max())
+
+
+def test_mirror_with_the_classic_wave_needs_one_part_and_matches_the_full_model(tmp_path):
+    hpfem = pytest.importorskip("hpfem")
+    if not hasattr(hpfem, "MirrorSymmetricScattering3D"):
+        pytest.skip("hpfem without mirror symmetry")
+    c0, r0 = run_worker(tmp_path / "f", small(order=1, quarter=False))
+    c1, r1 = run_worker(tmp_path / "m", mirror_model("xy"))
+    assert c0 == 0 and c1 == 0
+    a, b = r0["points"][0], r1["points"][0]
+    assert b["parts"] == 1                                              # x-polarised wave along z: odd in x, even in y
+    assert b["q_sca"] == pytest.approx(a["q_sca"], rel=1e-6) and b["q_abs"] == pytest.approx(a["q_abs"], abs=1e-6)
+
+
+def test_app_mirror_controls_without_exception(tmp_path):
+    pytest.importorskip("hpfem")
+    from streamlit.testing.v1 import AppTest
+
+    at = AppTest.from_file(str(HERE / "fem_app.py"), default_timeout=120)
+    at.session_state["app_mode"] = "threed"
+    at.session_state["work_dir"] = str(tmp_path)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    ver = at.session_state["td_ver"]
+    at.selectbox(key=f"td_sym_{ver}").select("mirror").run()
+    assert not at.exception, [e.value for e in at.exception]
+    at.number_input(key=f"td_th_{ver}").set_value(30.0).run()
+    assert not at.exception, [e.value for e in at.exception]
+    at.checkbox(key=f"td_mx_{ver}").uncheck()
+    at.checkbox(key=f"td_my_{ver}").uncheck()
+    at.run()                                                                                   # no plane: an error message, not an exception
+    assert not at.exception and any("mindestens eine Ebene" in e.value for e in at.error)
