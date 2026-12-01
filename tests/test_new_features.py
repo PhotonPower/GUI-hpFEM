@@ -162,7 +162,7 @@ def test_iso_figures():
 
 def test_older_source_build_detected(tmp_path, monkeypatch):
     import sys
-    from fem_gui import fem_run as fr
+    import fem_run as fr
     assert fr.version_tuple("0.5.0") > fr.version_tuple("0.4.0") > fr.version_tuple("")
     fake = tmp_path / "hpfem"
     fake.mkdir()
