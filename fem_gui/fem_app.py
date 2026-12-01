@@ -36,6 +36,7 @@ import fem_threed_app  # noqa: E402
 import fem_time_app  # noqa: E402
 import fem_wg_app  # noqa: E402
 import fem_xgrating_app  # noqa: E402
+import fem_cyclic_app  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 S = st.session_state
@@ -61,7 +62,8 @@ if _worker.is_file():
                "fem_emit_worker.py", "fem_wg.py", "fem_wg_app.py", "fem_wg_worker.py", "fem_disp.py", "fem_bands.py", "fem_bands_app.py", "fem_bands_worker.py", "fem_study_worker.py",
                "fem_thermo.py", "fem_thermo_app.py", "fem_thermo_worker.py", "fem_thermo3d.py", "fem_thermo3d_app.py", "fem_thermo3d_worker.py",
                "fem_threed.py", "fem_threed_app.py", "fem_threed_worker.py", "fem_threed_gmsh.py", "fem_ports3d.py", "fem_ports3d_app.py", "fem_ports3d_worker.py", "fem_ring3d_mesh.py",
-               "fem_time.py", "fem_time_app.py", "fem_time_worker.py", "fem_xgrating.py", "fem_xgrating_app.py", "fem_xgrating_worker.py"):
+               "fem_time.py", "fem_time_app.py", "fem_time_worker.py", "fem_xgrating.py", "fem_xgrating_app.py", "fem_xgrating_worker.py",
+               "fem_cyclic.py", "fem_cyclic_app.py", "fem_cyclic_worker.py"):
         if not (HERE / _f).is_file():
             _old.append(f"{_f}: nicht gefunden (muss neben fem_app.py liegen)")
     _wmiss = [k for k in ("absorbed_exact", "triangulation_data", "set_periodic", "symmetrise_periodic", "design_pml", "GratingRun", "adaptive_grating_point",
@@ -218,7 +220,8 @@ MODES = {"periodic": "Periodische Struktur (Gitter, Metaoberfläche)", "axi": "R
          "threed": "3D-Strukturen (Kugel, Würfel, kubischer Kristall)",
          "threed_wg": "3D-Wellenleiter und Ports (Streifen, Koppler, Ring)",
          "time": "Zeitbereich: Pulse, Sonden, Spektren",
-         "xgrating": "Kreuzgitter (doppelt periodisch, Eingabemaske)"}
+         "xgrating": "Kreuzgitter (doppelt periodisch, Eingabemaske)",
+         "cyclic": "Cluster mit Drehsymmetrie C_n (2D, Sektor)"}
 app_mode = st.sidebar.radio("Art des Modells", list(MODES), format_func=MODES.get, key="app_mode",
                             help="Periodisch: Elementarzelle mit Bloch-Rändern, ebene Welle (Streuung, Beugung). Rotationskörper: Struktur mit "
                                  "Rotationssymmetrie um z (Mikrosäule, Kugel, Scheibe), Resonanzen und Emission eines Dipols. Studie: Optimierung, "
@@ -505,6 +508,9 @@ if app_mode == "time":
     st.stop()
 if app_mode == "xgrating":
     fem_xgrating_app.render_xgrating(dict(py=py, repo=repo, work=work, threads=threads, lib=lib, FEATS=FEATS))
+    st.stop()
+if app_mode == "cyclic":
+    fem_cyclic_app.render_cyclic(dict(py=py, repo=repo, work=work, threads=threads, lib=lib, FEATS=FEATS))
     st.stop()
 
 # ------------------------------------------------------------------------------------------------------------------ tabs
